@@ -1,0 +1,23 @@
+{
+  "id": "ozon-mcp",
+  "name": "Ozon",
+  "entry": "server.mjs",
+  "capabilities": {
+    "webSession": {
+      "displayName": "Ozon",
+      "origin": "https://www.ozon.ru",
+      "cookieDomainSuffix": "ozon.ru",
+      "homePath": "/",
+      "loginURL": "https://www.ozon.ru/",
+      "desktopUserAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+      "mobileUserAgent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+      "allowedHostSuffixes": [
+        "ozon.ru"
+      ],
+      "envURLKey": "PLUGIN_BRIDGE_URL",
+      "envTokenKey": "PLUGIN_BRIDGE_TOKEN",
+      "authUserCookieName": "__Secure-user-id",
+      "authAccessCookieName": "__Secure-access-token"
+    }
+  }
+}
