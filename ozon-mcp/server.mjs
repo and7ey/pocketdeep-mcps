@@ -511,14 +511,17 @@ async function fetchComposerDirect(composerPath) {
 
 function parseBridgeFetchResult(result, expectedTier) {
   const tier = result.tier || expectedTier;
-  if (result.blocked) {
+  if (result.offline || result.error === "web_session_offline") {
+    throw new OzonError("ozon_offline", result.message || "Нет доступа к ozon.ru. Проверьте интернет/VPN; Ozon режет VPN и датацентровые сети.");
+  }
+  if (result.timeout || result.error === "timeout") {
+    throw new OzonError("ozon_timeout", result.message || "Ozon не ответил вовремя (timeout). Повторите запрос.");
+  }
+  if (result.blocked || result.human || result.error === "needs_human") {
     throw new OzonError(
       "antibot_blocked",
       result.message || "Ozon показал проверку/блокировку. Откройте экран входа в настройках приложения и пройдите проверку или войдите в аккаунт.",
     );
-  }
-  if (result.offline) {
-    throw new OzonError("ozon_offline", "Нет доступа к ozon.ru. Проверьте интернет/VPN; Ozon режет VPN и датацентровые сети.");
   }
   if (result.status === 401 || result.status === 403) {
     throw new OzonError("antibot_blocked", `Ozon вернул HTTP ${result.status} (антибот/доступ ограничен). Пройдите проверку на экране входа в настройках приложения.`);
@@ -713,7 +716,8 @@ async function domTool(pagePath, action, page, limit) {
     if (nav.blocked) {
       return accountOutcome({ status: nav.human ? "needs_human" : "needs_login", title: nav.title, url: nav.url });
     }
-    if (nav.offline) throw new OzonError("ozon_offline", "Нет доступа к ozon.ru. Проверьте интернет/VPN.");
+    if (nav.offline) throw new OzonError("ozon_offline", nav.message || "Нет доступа к ozon.ru. Проверьте интернет/VPN.");
+    if (nav.timeout) throw new OzonError("ozon_timeout", nav.message || "Ozon не ответил вовремя (timeout). Повторите запрос.");
     throw new OzonError("navigation_failed", nav.message || nav.error || "Не удалось открыть страницу Ozon");
   }
   const skip = (page - 1) * limit;
@@ -759,7 +763,8 @@ async function toolOrders(args) {
     if (nav.blocked) {
       return accountOutcome({ status: nav.human ? "needs_human" : "needs_login", title: nav.title, url: nav.url });
     }
-    if (nav.offline) throw new OzonError("ozon_offline", "Нет доступа к ozon.ru. Проверьте интернет/VPN.");
+    if (nav.offline) throw new OzonError("ozon_offline", nav.message || "Нет доступа к ozon.ru. Проверьте интернет/VPN.");
+    if (nav.timeout) throw new OzonError("ozon_timeout", nav.message || "Ozon не ответил вовремя (timeout). Повторите запрос.");
     throw new OzonError("navigation_failed", nav.message || nav.error || "Не удалось открыть список заказов Ozon");
   }
   const evaluated = await bridge("/eval", "POST", {
@@ -1281,7 +1286,8 @@ async function navigateToPath(path) {
     if (nav.blocked) {
       return { ok: false, result: accountOutcome({ status: nav.human ? "needs_human" : "needs_login", title: nav.title, url: nav.url }) };
     }
-    if (nav.offline) throw new OzonError("ozon_offline", "Нет доступа к ozon.ru. Проверьте интернет/VPN.");
+    if (nav.offline) throw new OzonError("ozon_offline", nav.message || "Нет доступа к ozon.ru. Проверьте интернет/VPN.");
+    if (nav.timeout) throw new OzonError("ozon_timeout", nav.message || "Ozon не ответил вовремя (timeout). Повторите запрос.");
     throw new OzonError("navigation_failed", nav.message || nav.error || "Не удалось открыть страницу Ozon");
   }
   return { ok: true };
