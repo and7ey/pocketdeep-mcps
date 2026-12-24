@@ -45,6 +45,10 @@ const ACCOUNT_DOM_RAW = fs.readFileSync(path.join(PLUGIN_DIR, "account_dom.js"),
 const ORDERS_LIST_DOM = fs.readFileSync(path.join(PLUGIN_DIR, "orders_list_dom.js"), "utf8");
 const ORDERS_DETAILS_DOM = fs.readFileSync(path.join(PLUGIN_DIR, "orders_details_dom.js"), "utf8");
 const CHECKOUT_DOM = fs.readFileSync(path.join(PLUGIN_DIR, "checkout_dom.js"), "utf8");
+// In-memory cache of the full archive scan (all year filters). Holds only
+// order-list metadata from the owner's session; never written to disk.
+const ORDERS_HISTORY_TTL_MS = 120000;
+let ordersHistoryCache = null;
 const WEB_ORIGIN = (process.env.PLUGIN_WEB_ORIGIN || "https://www.ozon.ru").replace(/\/+$/, "");
 const ACCOUNT_DOM = WEB_ORIGIN === "https://www.ozon.ru"
   ? ACCOUNT_DOM_RAW
@@ -754,14 +758,52 @@ async function toolFavorites(args) {
   return result;
 }
 
-async function toolOrders(args) {
-  const limit = optionalInt(args.limit, "limit", 1, 10, 3);
-  const includeItems = args.include_items !== false && args.include_details !== false;
+function normalizeOrderSearch(value) {
+  return String(value ?? "")
+    .toLowerCase()
+    .replace(/ё/g, "е")
+    .replace(/(январ|феврал|март|апрел|май|мая|июн|июл|август|сентябр|октябр|ноябр|декабр)[а-я]*/g, (m, stem) => (stem === "мая" ? "май" : stem))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function orderSearchRecord(order) {
+  const haystack = normalizeOrderSearch([
+    order.order_number || "",
+    order.grouped ? "групповой заказ без номера" : "",
+    order.status_line || "",
+    order.status || "",
+    order.date_text || "",
+    order.date_iso || "",
+    order.order_year || "",
+    order.delivery || "",
+    (order.prices || []).join(" "),
+    order.total || "",
+    order.text || "",
+  ].join(" | "));
+  return {
+    haystack,
+    compact: haystack.replace(/[\s\u00a0₽|]/g, ""),
+  };
+}
+
+function publicOrderCard(order) {
+  const {key, text, date_ts, ...rest} = order;
+  return rest;
+}
+
+async function fetchOrdersHistory({year = null, refresh = false} = {}) {
+  const now = Date.now();
+  if (!refresh && ordersHistoryCache && now - ordersHistoryCache.at < ORDERS_HISTORY_TTL_MS) {
+    if (!year || ordersHistoryCache.data.years_scanned?.includes(year)) {
+      return {listResult: ordersHistoryCache.data, cached: true, cacheAge: Math.floor((now - ordersHistoryCache.at) / 1000)};
+    }
+  }
   await paceOzonRequest();
   const nav = await bridge("/navigate", "POST", { path: "/my/orderlist/" });
   if (!nav.ok) {
     if (nav.blocked) {
-      return accountOutcome({ status: nav.human ? "needs_human" : "needs_login", title: nav.title, url: nav.url });
+      return {outcome: accountOutcome({ status: nav.human ? "needs_human" : "needs_login", title: nav.title, url: nav.url })};
     }
     if (nav.offline) throw new OzonError("ozon_offline", nav.message || "Нет доступа к ozon.ru. Проверьте интернет/VPN.");
     if (nav.timeout) throw new OzonError("ozon_timeout", nav.message || "Ozon не ответил вовремя (timeout). Повторите запрос.");
@@ -769,21 +811,103 @@ async function toolOrders(args) {
   }
   const evaluated = await bridge("/eval", "POST", {
     script: ORDERS_LIST_DOM,
-    arguments: { limit },
+    arguments: year ? { year } : {},
   });
   const listResult = evaluated.result;
   if (!listResult || listResult.status !== "ok") {
-    return accountOutcome({ status: listResult?.status || "unavailable" });
+    return {outcome: accountOutcome({ status: listResult?.status || "unavailable" })};
   }
-  const orders = (listResult.orders || []).slice(0, limit);
-  let latestOrder = null;
+  if (!year) {
+    ordersHistoryCache = {at: Date.now(), data: listResult};
+  }
+  return {listResult, cached: false, cacheAge: 0};
+}
+
+async function toolOrders(args) {
+  const limit = optionalInt(args.limit, "limit", 1, 100, 20);
+  const page = optionalInt(args.page, "page", 1, 100, null);
+  const offset = args.offset !== undefined && args.offset !== null && args.offset !== ""
+    ? optionalInt(args.offset, "offset", 0, 10000, 0)
+    : (page !== null ? (page - 1) * limit : 0);
+  const year = args.year !== undefined && args.year !== null && args.year !== ""
+    ? optionalInt(args.year, "year", 2010, 2100, null)
+    : null;
+  const includeItems = args.include_items !== false && args.include_details !== false;
+  const countOnly = args.count_only === true;
+  const refresh = args.refresh === true;
+  const rawQuery = typeof args.query === "string" && args.query.trim()
+    ? args.query.trim()
+    : (typeof args.product_query === "string" && args.product_query.trim() ? args.product_query.trim() : "");
+  if (rawQuery.length > 200) throw new OzonError("bad_request", "query is too long (max 200)");
+  const query = normalizeOrderSearch(rawQuery);
+  const queryCompact = query.replace(/[\s\u00a0₽]/g, "");
+  const queryTerms = query.split(/\s+/).filter(Boolean);
+
+  const fetched = await fetchOrdersHistory({year, refresh});
+  if (fetched.outcome) return fetched.outcome;
+  const listResult = fetched.listResult;
   const warnings = [];
-  if (includeItems && orders.length) {
-    const first = orders[0];
-    if (first.order_number) {
+  const allOrders = Array.isArray(listResult.orders) ? listResult.orders : [];
+  const yearsAvailable = Array.isArray(listResult.years_available) ? listResult.years_available : [];
+  const yearsScanned = Array.isArray(listResult.years_scanned) ? listResult.years_scanned : [];
+
+  let filtered = year ? allOrders.filter((order) => Number(order.order_year) === year) : allOrders.slice();
+  if (query) {
+    filtered = filtered.filter((order) => {
+      const record = orderSearchRecord(order);
+      if (queryTerms.every((term) => record.haystack.includes(term) || record.compact.includes(term))) return true;
+      return queryCompact.length > 0 && record.compact.includes(queryCompact);
+    });
+    if (!filtered.length) warnings.push("no_matches_for_query_in_order_list");
+  }
+  filtered.sort((a, b) => (Number(b.date_ts) || 0) - (Number(a.date_ts) || 0));
+
+  const uniqueNumbers = [];
+  const seenNumbers = new Set();
+  for (const order of filtered) {
+    if (order.order_number && !seenNumbers.has(order.order_number)) {
+      seenNumbers.add(order.order_number);
+      uniqueNumbers.push(order.order_number);
+    }
+  }
+  const coverage = {
+    scope: year ? `year:${year}` : (query ? "full_history_query" : "full_history"),
+    years_available: yearsAvailable,
+    years_scanned: yearsScanned,
+    all_years_scanned: !year && yearsAvailable.length > 0 && yearsAvailable.every((y) => yearsScanned.includes(y)),
+    cards_collected: allOrders.length,
+    grouped_cards: allOrders.filter((order) => order.grouped).length,
+    search_fields: query ? ["order_number", "date", "status", "delivery", "sum", "year"] : undefined,
+  };
+
+  if (countOnly) {
+    return {
+      status: "success",
+      tier_used: "webkit",
+      count_only: true,
+      total_orders: filtered.length,
+      orders_seen: allOrders.length,
+      unique_order_numbers: uniqueNumbers.length,
+      matching_orders: filtered.length,
+      total_collected: allOrders.length,
+      year: year ?? undefined,
+      query: rawQuery || undefined,
+      coverage,
+      cached: fetched.cached,
+      cache_age_seconds: fetched.cacheAge,
+      warnings,
+    };
+  }
+
+  const pageOrders = filtered.slice(offset, offset + limit);
+  const hasMore = offset + pageOrders.length < filtered.length;
+  let latestOrder = null;
+  if (includeItems && offset === 0 && pageOrders.length) {
+    const firstWithNumber = pageOrders.find((order) => order.order_number);
+    if (firstWithNumber) {
       await paceOzonRequest();
       const detailsNav = await bridge("/navigate", "POST", {
-        path: `/my/orderdetails/?orderNumber=${encodeURIComponent(first.order_number)}`,
+        path: `/my/orderdetails/?orderNumber=${encodeURIComponent(firstWithNumber.order_number)}`,
       });
       if (detailsNav.ok) {
         const detailsEval = await bridge("/eval", "POST", { script: ORDERS_DETAILS_DOM, arguments: {} });
@@ -797,11 +921,25 @@ async function toolOrders(args) {
       }
     }
   }
+
   return {
     status: "success",
     tier_used: "webkit",
-    count: orders.length,
-    orders,
+    count: pageOrders.length,
+    offset,
+    limit,
+    total_orders: filtered.length,
+    total_matched: filtered.length,
+    total_collected: allOrders.length,
+    unique_order_numbers: uniqueNumbers.length,
+    has_more: hasMore,
+    next_offset: hasMore ? offset + pageOrders.length : null,
+    year: year ?? undefined,
+    query: rawQuery || undefined,
+    coverage,
+    cached: fetched.cached,
+    cache_age_seconds: fetched.cacheAge,
+    orders: pageOrders.map(publicOrderCard),
     latest_order: latestOrder,
     warnings,
   };
@@ -1950,12 +2088,20 @@ const TOOLS = [
   },
   {
     name: "ozon_orders",
-    description: "Последние заказы (покупки) Ozon из истории аккаунта: номер заказа, статус, дата, доставка, сумма; для самого свежего заказа — товары, дата оформления, итоги и способ оплаты. Только чтение. Требует входа в Ozon.",
+    description: "Полная история покупок/заказов Ozon (вкладка «Завершённые»): проходит ВСЕ доступные фильтры по годам (2019…2026 и т.д.), а не только первые 10–35 заказов. Возвращает карточки заказов: номер, статус, дату, доставку, цены/сумму, год; для первого заказа на странице (offset=0) — также состав, итоги и оплату. Пагинация: limit 1..100 (по умолчанию 20), offset/next_offset или page; при has_more=true запросите next_offset. Поиск по всей истории: query (номер, дата/месяц, год, статус, доставка, сумма, фрагмент текста); query/product_query проходит все годы. year — ограничить одним годом. count_only — только количество. Результат кэшируется в памяти 120 с (refresh=true — пересканировать). Названия товаров не отображаются в карточках списка: для состава конкретного номера используйте ozon_order_status. Только чтение. Требует входа.",
     inputSchema: {
       type: "object",
       properties: {
-        limit: { type: "integer", minimum: 1, maximum: 10, description: "Сколько последних заказов вернуть (по умолчанию 3)." },
-        include_items: { type: "boolean", description: "Загрузить состав и итоги последнего заказа (по умолчанию true)." },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "Сколько заказов вернуть за вызов (по умолчанию 20, максимум 100)." },
+        offset: { type: "integer", minimum: 0, maximum: 10000, description: "Смещение по полной истории (next_offset из предыдущего ответа)." },
+        page: { type: "integer", minimum: 1, maximum: 100, description: "Альтернатива offset: номер страницы (1 = первые limit заказов)." },
+        year: { type: "integer", minimum: 2010, maximum: 2100, description: "Только заказы выбранного года (фильтр Ozon). Без year сканируется вся история." },
+        query: { type: "string", description: "Поиск по всей истории: номер заказа, дата/месяц/год, статус, доставка, сумма или фрагмент текста карточки." },
+        product_query: { type: "string", description: "Алиас query (для совместимости)." },
+        count_only: { type: "boolean", description: "Вернуть только количество/охват без списка заказов." },
+        include_items: { type: "boolean", description: "Загрузить состав и итоги первого заказа на странице (offset=0; по умолчанию true)." },
+        include_details: { type: "boolean", description: "Алиас include_items." },
+        refresh: { type: "boolean", description: "Принудительно пересканировать историю заказов, игнорируя кэш." },
       },
     },
   },

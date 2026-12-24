@@ -8,7 +8,7 @@ servers can be added without changing existing ones.
 
 | Folder | MCP id | Tools | Notes |
 | --- | --- | --- | --- |
-| [`ozon-mcp`](ozon-mcp/) | `ozon-mcp` | 21 | Ozon marketplace: search, smart search jobs, card, reviews, cart/favorites, orders, checkout/topup/order confirmation; antibot solver in `antibot/`. Uses the generic `webSession` capability of the PocketDeep host. |
+| [`ozon-mcp`](ozon-mcp/) | `ozon-mcp` | 21 | Ozon marketplace: search, smart search jobs, card, reviews, cart/favorites, full order history (all years, search/pagination), checkout/topup/order confirmation; antibot solver in `antibot/`. Uses the generic `webSession` capability of the PocketDeep host. |
 
 ## Repository layout
 
@@ -64,3 +64,14 @@ servers can be added without changing existing ones.
 
 See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). No license file is
 included yet; confirm licensing before redistribution.
+
+
+## Installing in PocketDeep
+
+PocketDeep no longer bundles Ozon MCP. Install plugins from GitHub inside the
+app: **Settings → MCP-серверы → Установка из GitHub**, default repository
+`https://github.com/and7ey/pocketdeep-mcps`. The app downloads every folder
+containing `plugin.json` into `Documents/MCP` and starts it in the embedded
+Node.js runtime. Plugins with `capabilities.webSession` (like `ozon-mcp`) are
+detected automatically; after installing, open **Settings → Веб-сессия плагина**
+to sign in to the site in the visible window.
